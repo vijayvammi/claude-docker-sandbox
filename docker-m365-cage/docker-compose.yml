@@ -1,0 +1,57 @@
+# Two containers. The agent has NO route to the internet — its only way out is
+# the egress proxy, which enforces the read-only policy. "Physically cannot
+# write" is a property of the network topology, not of the agent behaving.
+
+services:
+  egress:
+    image: mitmproxy/mitmproxy:latest
+    command: >
+      mitmdump -s /policy.py
+      --mode regular
+      --listen-host 0.0.0.0 --listen-port 8080
+      --set connection_strategy=lazy
+      --set block_global=false
+    volumes:
+      - ./proxy/policy.py:/policy.py:ro
+      - mitm-ca:/home/mitmproxy/.mitmproxy      # CA shared with the agent
+    networks: [cage, outside]                    # straddles both — the only bridge
+
+  agent:
+    build: ./agent
+    depends_on: [egress]
+    # Default: launch Claude straight away, skipping the per-action permission
+    # prompts (safe here — the cage enforces read-only + no-exfil at the network,
+    # so "skip permissions" can't grant more than the proxy already allows).
+    # Allowed because the entrypoint drops to the non-root `node` user.
+    # Override for a shell:  docker compose run agent bash
+    command: ["claude", "--dangerously-skip-permissions"]
+    environment:
+      # Force ALL egress through the proxy (the cage has no other route anyway).
+      HTTP_PROXY: http://egress:8080
+      HTTPS_PROXY: http://egress:8080
+      NODE_EXTRA_CA_CERTS: /mitm-ca/mitmproxy-ca-cert.pem   # trust MITM CA (Graph only)
+      # --- Claude / Bedrock (LLM traffic is passed through, not intercepted) ---
+      CLAUDE_CODE_USE_BEDROCK: "1"
+      CLAUDE_CODE_SKIP_BEDROCK_AUTH: "1"
+      ANTHROPIC_BEDROCK_BASE_URL: https://ai-gateway.example.com/bedrock
+      AWS_REGION: us-east-1
+      AWS_BEARER_TOKEN_BEDROCK: ${ANTHROPIC_KEY:-}
+      # --- Microsoft Graph token (minted on host, passed in) ---
+      # Named ACCESS_TOKEN because that's what an agent naturally reaches for.
+      ACCESS_TOKEN: ${ACCESS_TOKEN:-}
+    working_dir: /home/node
+    volumes:
+      - mitm-ca:/mitm-ca:ro
+      - ./agent/CLAUDE.md:/home/node/CLAUDE.md:ro  # tells Claude the token var + read-only rules
+    networks: [cage]                              # internal only — no internet
+    stdin_open: true
+    tty: true
+
+networks:
+  cage:
+    internal: true                               # <-- the cage: no route to the internet
+  outside:
+    driver: bridge
+
+volumes:
+  mitm-ca:
